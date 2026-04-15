@@ -5,23 +5,32 @@ from pathlib import Path
 from tempfile import gettempdir
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
 
 from calibre.utils.config import JSONConfig
 from calibre_plugins.min_flask_ia import highlights_sync, progress_sync
 
 
 class WebServerController:
+    _LOG_MAX_BYTES = 5 * 1024 * 1024  # 5 MB
+    _LOG_RETENTION_DAYS = 7
+    _LOG_CLEANUP_INTERVAL_SEC = 3600
+
     def __init__(self):
         self._server = None
         self._thread = None
         self._lock = threading.Lock()
         self._store_lock = threading.Lock()
         self._port = None
+        self._bind_ip = "127.0.0.1"
+        self._base_path = ""
+        self._read_done_threshold = 0.98
         self._open_registrations = True
         self._receive_random_device_id = False
         self._log_requests = False
         self._log_path = None
         self._log_lock = threading.Lock()
+        self._last_log_cleanup = 0.0
         self._db_getter = None
         self._mapping_getter = None
         self._prefs = JSONConfig("plugins/min_flask_ia")
@@ -39,11 +48,27 @@ class WebServerController:
     def _read_json_body(self, handler):
         length = int(handler.headers.get("Content-Length", "0"))
         if length <= 0:
+            if self._log_requests:
+                self._log_debug(
+                    f"[http_request] method={getattr(handler, 'command', '-')} "
+                    f"path={getattr(handler, 'path', '-')} content_length=0 body=<empty>"
+                )
             return None
         raw = handler.rfile.read(length)
+        raw_text = raw.decode("utf-8", errors="replace")
+        if self._log_requests:
+            self._log_debug(
+                f"[http_request] method={getattr(handler, 'command', '-')} "
+                f"path={getattr(handler, 'path', '-')} content_length={length} body={raw_text}"
+            )
         try:
-            return json.loads(raw.decode("utf-8"))
+            return json.loads(raw_text)
         except Exception:
+            if self._log_requests:
+                self._log_debug(
+                    f"[http_request] invalid_json method={getattr(handler, 'command', '-')} "
+                    f"path={getattr(handler, 'path', '-')} body={raw_text}"
+                )
             return None
 
     def _send_json(self, handler, status, payload):
@@ -54,6 +79,15 @@ class WebServerController:
         handler.end_headers()
         handler.wfile.write(raw)
         self._log_request_line(handler, status, raw)
+        if self._log_requests:
+            try:
+                resp_text = raw.decode("utf-8", errors="replace")
+            except Exception:
+                resp_text = "<decode-error>"
+            self._log_debug(
+                f"[http_response] method={getattr(handler, 'command', '-')} "
+                f"path={getattr(handler, 'path', '-')} status={status} body={resp_text}"
+            )
 
     def _resolve_log_path(self):
         base = None
@@ -83,6 +117,7 @@ class WebServerController:
         )
         try:
             with self._log_lock:
+                self._cleanup_logs_if_needed_locked()
                 with open(self._log_path, "a", encoding="utf-8") as f:
                     f.write(line + "\n")
         except Exception:
@@ -94,10 +129,78 @@ class WebServerController:
         line = f"{datetime.now().isoformat()} DEBUG {message}"
         try:
             with self._log_lock:
+                self._cleanup_logs_if_needed_locked()
                 with open(self._log_path, "a", encoding="utf-8") as f:
                     f.write(line + "\n")
         except Exception:
             pass
+
+    def _cleanup_logs_if_needed_locked(self):
+        if not self._log_path:
+            return
+        now = time.time()
+        if now - float(self._last_log_cleanup or 0.0) < self._LOG_CLEANUP_INTERVAL_SEC:
+            return
+        self._last_log_cleanup = now
+
+        try:
+            p = Path(self._log_path)
+            if p.exists() and p.stat().st_size >= self._LOG_MAX_BYTES:
+                ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+                rotated = p.with_name(f"{p.stem}.{ts}{p.suffix}")
+                p.replace(rotated)
+        except Exception:
+            pass
+
+        try:
+            p = Path(self._log_path)
+            parent = p.parent
+            stem = p.stem
+            suffix = p.suffix
+            expire_before = now - self._LOG_RETENTION_DAYS * 86400
+            for cand in parent.glob(f"{stem}.*{suffix}"):
+                try:
+                    if cand.is_file() and cand.stat().st_mtime < expire_before:
+                        cand.unlink()
+                except Exception:
+                    pass
+            if p.exists() and p.stat().st_mtime < expire_before:
+                p.unlink()
+        except Exception:
+            pass
+
+    @staticmethod
+    def _normalize_base_path(base_path):
+        value = str(base_path or "").strip()
+        if not value:
+            return ""
+        if not value.startswith("/"):
+            value = "/" + value
+        while "//" in value:
+            value = value.replace("//", "/")
+        parts = [p for p in value.split("/") if p]
+        deduped = []
+        for part in parts:
+            if not deduped or deduped[-1] != part:
+                deduped.append(part)
+        if not deduped:
+            return ""
+        return "/" + "/".join(deduped)
+
+    def _route_path(self, raw_path):
+        path = urlsplit(str(raw_path or "")).path or "/"
+        base = self._base_path
+        if not base:
+            return path
+        # Prefer prefixed path (direct access), e.g. /koreader/healthstatus -> /healthstatus
+        if path == base:
+            return "/"
+        prefix = base + "/"
+        if path.startswith(prefix):
+            trimmed = path[len(base) :]
+            return trimmed if trimmed.startswith("/") else "/" + trimmed
+        # Also accept already-stripped path from reverse proxies, e.g. /healthstatus.
+        return path
 
     def _auth(self, handler):
         username = handler.headers.get("x-auth-user") or handler.headers.get("X-Auth-User")
@@ -224,13 +327,20 @@ class WebServerController:
     def _update_progress(self, mapping, book_id, body):
         db = self._db_getter()
         timestamp = int(time.time())
+        percentage = float(body["percentage"])
+        is_finished = percentage >= float(self._read_done_threshold)
+        reading_status = "Read" if is_finished else "Reading"
         payload = {
             mapping["progress"]: body["progress"],
-            mapping["percentage"]: float(body["percentage"]),
+            mapping["percentage"]: percentage,
             mapping["device"]: body["device"],
             mapping["device_id"]: body["device_id"],
             mapping["timestamp"]: datetime.fromtimestamp(timestamp, tz=timezone.utc),
         }
+        if mapping.get("is_finished"):
+            payload[mapping["is_finished"]] = bool(is_finished)
+        if mapping.get("reading_status"):
+            payload[mapping["reading_status"]] = reading_status
         for field, value in payload.items():
             db.set_field(field, {book_id: value})
         return timestamp
@@ -308,11 +418,19 @@ class WebServerController:
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self):
+                self.route_path = owner._route_path(self.path)
+                if self.route_path is None:
+                    owner._send_json(self, 404, {"error": "not found"})
+                    return
                 if progress_sync.handle_post(owner, self):
                     return
                 owner._send_json(self, 404, {"error": "not found"})
 
             def do_PUT(self):
+                self.route_path = owner._route_path(self.path)
+                if self.route_path is None:
+                    owner._send_json(self, 404, {"error": "not found"})
+                    return
                 if progress_sync.handle_put(owner, self):
                     return
                 if highlights_sync.handle_put(owner, self):
@@ -320,14 +438,18 @@ class WebServerController:
                 owner._send_json(self, 404, {"error": "not found"})
 
             def do_GET(self):
-                if self.path == "/health":
+                self.route_path = owner._route_path(self.path)
+                if self.route_path is None:
+                    owner._send_json(self, 404, {"error": "not found"})
+                    return
+                if self.route_path == "/health":
                     payload = {
                         "status": "ok",
                         "service": "calibre-plugin-http",
                     }
                     owner._send_json(self, 200, payload)
                     return
-                if self.path == "/healthstatus":
+                if self.route_path == "/healthstatus":
                     owner._send_json(self, 200, {"message": "healthy"})
                     return
                 if progress_sync.handle_get(owner, self):
@@ -347,6 +469,9 @@ class WebServerController:
         port,
         db_getter,
         get_mapping,
+        bind_ip="127.0.0.1",
+        base_path="",
+        read_done_threshold=0.98,
         open_registrations=True,
         receive_random_device_id=False,
         log_requests=False,
@@ -357,13 +482,16 @@ class WebServerController:
 
             self._db_getter = db_getter
             self._mapping_getter = get_mapping
+            self._bind_ip = str(bind_ip or "127.0.0.1")
+            self._base_path = self._normalize_base_path(base_path)
+            self._read_done_threshold = max(0.0, min(1.0, float(read_done_threshold)))
             self._open_registrations = bool(open_registrations)
             self._receive_random_device_id = bool(receive_random_device_id)
             self._log_requests = bool(log_requests)
             self._log_path = self._resolve_log_path() if self._log_requests else None
 
             handler_cls = self._make_handler()
-            self._server = ThreadingHTTPServer(("127.0.0.1", int(port)), handler_cls)
+            self._server = ThreadingHTTPServer((self._bind_ip, int(port)), handler_cls)
             self._port = int(port)
 
             def _run():
@@ -383,7 +511,10 @@ class WebServerController:
                 self._port = None
                 return False, "服务启动失败"
 
-            return True, f"服务已启动: http://127.0.0.1:{self._port}/healthstatus"
+            return (
+                True,
+                f"服务已启动: http://{self._bind_ip}:{self._port}{self._base_path}/healthstatus",
+            )
 
     def stop(self):
         with self._lock:

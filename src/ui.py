@@ -9,7 +9,7 @@ from qt.core import QDesktopServices, QDialog, QHBoxLayout, QListWidget, QMenu, 
 from calibre.gui2 import error_dialog, info_dialog
 from calibre.gui2.actions import InterfaceAction
 
-from calibre_plugins.min_flask_ia.config import prefs
+from calibre_plugins.min_flask_ia.config import normalize_base_path, prefs
 from calibre_plugins.min_flask_ia.highlight_dedupe import dedupe_highlights_for_book
 from calibre_plugins.min_flask_ia.webserver import WebServerController
 
@@ -69,6 +69,9 @@ class MinimalFlaskInterfaceAction(InterfaceAction):
 
     def _read_settings(self):
         self.port = int(prefs["port"])
+        self.bind_ip = str(prefs["bind_ip"] or "127.0.0.1")
+        self.base_path = normalize_base_path(prefs["base_path"])
+        self.read_done_threshold = max(0.0, min(1.0, float(prefs["read_done_threshold"] or 0.98)))
         self.open_registrations = bool(prefs["open_registrations"])
         self.receive_random_device_id = bool(prefs["receive_random_device_id"])
         self.auto_start_server = bool(prefs["auto_start_server"])
@@ -80,10 +83,13 @@ class MinimalFlaskInterfaceAction(InterfaceAction):
             "device": str(prefs["map_device"] or ""),
             "device_id": str(prefs["map_device_id"] or ""),
             "timestamp": str(prefs["map_timestamp"] or ""),
+            "is_finished": str(prefs["map_is_finished"] or ""),
+            "reading_status": str(prefs["map_reading_status"] or ""),
         }
 
     def _validate_mapping(self):
-        missing = [k for k, v in self.mapping.items() if not v]
+        required_keys = ("document", "progress", "percentage", "device", "device_id", "timestamp")
+        missing = [k for k in required_keys if not self.mapping.get(k)]
         if missing:
             return False, f"字段映射未完成: {', '.join(missing)}"
         return True, ""
@@ -96,6 +102,9 @@ class MinimalFlaskInterfaceAction(InterfaceAction):
             "配置已更新",
             (
                 f"当前端口: {self.port}\n"
+                f"绑定 IP: {self.bind_ip}\n"
+                f"路径前缀: {self.base_path or '/'}\n"
+                f"读完阈值: {self.read_done_threshold}\n"
                 f"允许注册: {self.open_registrations}\n"
                 f"随机 device_id: {self.receive_random_device_id}\n"
                 f"自动启动服务: {self.auto_start_server}\n"
@@ -106,6 +115,8 @@ class MinimalFlaskInterfaceAction(InterfaceAction):
                 f"device: {self.mapping['device']}\n"
                 f"device_id: {self.mapping['device_id']}\n"
                 f"timestamp: {self.mapping['timestamp']}\n"
+                f"is_finished: {self.mapping['is_finished']}\n"
+                f"reading_status: {self.mapping['reading_status']}\n"
                 "若服务正在运行，请先停止再重启。"
             ),
             show=True,
@@ -124,6 +135,9 @@ class MinimalFlaskInterfaceAction(InterfaceAction):
             self.port,
             db_getter=lambda: self.gui.current_db.new_api,
             get_mapping=lambda: dict(self.mapping),
+            bind_ip=self.bind_ip,
+            base_path=self.base_path,
+            read_done_threshold=self.read_done_threshold,
             open_registrations=self.open_registrations,
             receive_random_device_id=self.receive_random_device_id,
             log_requests=self.log_requests,
@@ -149,7 +163,11 @@ class MinimalFlaskInterfaceAction(InterfaceAction):
 
     def health_check(self):
         port = self.server.port if self.server and self.server.port else self.port
-        url = f"http://127.0.0.1:{port}/healthstatus"
+        bind_host = self.bind_ip
+        if bind_host in ("0.0.0.0", "::", ""):
+            bind_host = "127.0.0.1"
+        base_path = normalize_base_path(self.base_path)
+        url = f"http://{bind_host}:{port}{base_path}/healthstatus"
         try:
             with urlopen(url, timeout=2.0) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")

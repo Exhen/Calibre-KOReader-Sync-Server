@@ -27,7 +27,8 @@ def _fmt_datetime(ts):
 
 
 def handle_put(owner, handler):
-    if handler.path not in ("/syncs/highlights", "/syncs/highlights/"):
+    req_path = getattr(handler, "route_path", handler.path)
+    if req_path not in ("/syncs/highlights", "/syncs/highlights/"):
         return False
     ok, username, password = owner._auth(handler)
     if not ok:
@@ -125,13 +126,14 @@ def handle_put(owner, handler):
 
 
 def handle_get(owner, handler):
-    if not handler.path.startswith("/syncs/highlights/"):
+    req_path = getattr(handler, "route_path", handler.path)
+    if not req_path.startswith("/syncs/highlights/"):
         return False
     ok, username, password = owner._auth(handler)
     if not ok:
         owner._send_json(handler, 401, {"message": "Unauthorized"})
         return True
-    document = unquote(handler.path.replace("/syncs/highlights/", "", 1))
+    document = unquote(req_path.replace("/syncs/highlights/", "", 1))
     if not document:
         owner._send_json(handler, 400, {"message": "Invalid request"})
         return True

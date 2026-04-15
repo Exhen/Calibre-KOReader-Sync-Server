@@ -314,6 +314,25 @@ def _now_iso():
     return datetime.now(timezone.utc).isoformat()
 
 
+def _normalize_toc_family_titles(value):
+    if isinstance(value, (list, tuple)):
+        out = []
+        for x in value:
+            s = str(x or "").strip()
+            if s:
+                out.append(s)
+        return out
+    s = str(value or "").strip()
+    if not s:
+        return []
+    return [s]
+
+
+def _first_toc_title(value):
+    titles = _normalize_toc_family_titles(value)
+    return titles[0] if titles else ""
+
+
 def _infer_spine_index(item):
     pageno = int(item.get("pageno") or 0)
     if pageno > 0:
@@ -804,10 +823,16 @@ def _build_db_highlight_annotation(db, book_id, item, debug_log=None):
         )
         spine_index = spine_index0 if spine_index0 is not None else _infer_spine_index(item)
         spine_name = spine_name0 or spine_name1 or ""
-    chapter_title = str(item.get("chapter") or item.get("toc_family_titles") or item.get("title") or "").strip()
-    if not chapter_title:
+    toc_titles = _normalize_toc_family_titles(item.get("toc_family_titles"))
+    if not toc_titles:
+        fallback_title = str(item.get("chapter") or item.get("title") or "").strip()
+        if fallback_title:
+            toc_titles = [fallback_title]
+    if not toc_titles:
         epub_path = _book_epub_path(db, book_id)
         chapter_title = _toc_title_from_spine(epub_path, spine_name) or ""
+        if chapter_title:
+            toc_titles = [chapter_title]
     ts = str(item.get("datetime_updated") or item.get("datetime") or _now_iso())
     base_cfi = "/2/4/2/1:0"
     return {
@@ -817,7 +842,7 @@ def _build_db_highlight_annotation(db, book_id, item, debug_log=None):
         "spine_index": spine_index,
         "start_cfi": start_cfi or base_cfi,
         "end_cfi": end_cfi or start_cfi or base_cfi,
-        "toc_family_titles": chapter_title,
+        "toc_family_titles": toc_titles,
         "notes": str(item.get("note") or ""),
         "highlighted_text": str(item.get("text") or ""),
         "spine_name": spine_name,
@@ -1031,9 +1056,10 @@ def highlight_annotation_to_koreader_item(db, book_id, annot, debug_log=None):
 
     style_fields = _calibre_style_to_koreader_fields(annot.get("style") or {})
     ts = str(annot.get("timestamp") or "")
+    chapter_title = _first_toc_title(annot.get("toc_family_titles")) or str(annot.get("title") or "")
     item = {
-        "chapter": str(annot.get("toc_family_titles") or annot.get("title") or ""),
-        "title": str(annot.get("toc_family_titles") or annot.get("title") or ""),
+        "chapter": chapter_title,
+        "title": chapter_title,
         "text": str(annot.get("highlighted_text") or ""),
         "note": str(annot.get("notes") or ""),
         "datetime": ts,

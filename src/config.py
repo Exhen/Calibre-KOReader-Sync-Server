@@ -8,6 +8,7 @@ from qt.core import (
     QListWidget,
     QMessageBox,
     QPushButton,
+    QDoubleSpinBox,
     QSpinBox,
     Qt,
     QVBoxLayout,
@@ -21,6 +22,8 @@ from calibre.utils.config import JSONConfig
 
 prefs = JSONConfig("plugins/min_flask_ia")
 prefs.defaults["port"] = 18999
+prefs.defaults["bind_ip"] = "127.0.0.1"
+prefs.defaults["base_path"] = ""
 prefs.defaults["open_registrations"] = True
 prefs.defaults["receive_random_device_id"] = False
 prefs.defaults["auto_start_server"] = False
@@ -31,7 +34,29 @@ prefs.defaults["map_percentage"] = ""
 prefs.defaults["map_device"] = ""
 prefs.defaults["map_device_id"] = ""
 prefs.defaults["map_timestamp"] = ""
+prefs.defaults["map_is_finished"] = ""
+prefs.defaults["map_reading_status"] = ""
+prefs.defaults["read_done_threshold"] = 0.98
 prefs.defaults["users"] = {}
+
+
+def normalize_base_path(value):
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    if not raw.startswith("/"):
+        raw = "/" + raw
+    while "//" in raw:
+        raw = raw.replace("//", "/")
+    parts = [p for p in raw.split("/") if p]
+    deduped = []
+    for part in parts:
+        if not deduped or deduped[-1] != part:
+            deduped.append(part)
+    if not deduped:
+        return ""
+    return "/" + "/".join(deduped)
+
 
 KO_DOCUMENT_TEMPLATE = """python:
 def evaluate(book, context):
@@ -57,6 +82,16 @@ class ConfigWidget(QWidget):
         self.port.setValue(int(prefs["port"]))
         layout.addRow("服务监听端口", self.port)
 
+        self.bind_ip = QLineEdit(self)
+        self.bind_ip.setText(str(prefs["bind_ip"] or "127.0.0.1"))
+        self.bind_ip.setPlaceholderText("例如: 127.0.0.1 / 0.0.0.0")
+        layout.addRow("服务绑定 IP", self.bind_ip)
+
+        self.base_path = QLineEdit(self)
+        self.base_path.setText(normalize_base_path(prefs["base_path"]))
+        self.base_path.setPlaceholderText("例如: /koreader (留空表示根路径)")
+        layout.addRow("服务路径前缀", self.base_path)
+
         self.open_registrations = QCheckBox(self)
         self.open_registrations.setChecked(bool(prefs["open_registrations"]))
         layout.addRow("允许新用户注册", self.open_registrations)
@@ -81,6 +116,8 @@ class ConfigWidget(QWidget):
             ("device", {"text"}, "ko_device", "map_device"),
             ("device_id", {"text"}, "ko_device_id", "map_device_id"),
             ("timestamp", {"datetime"}, "ko_timestamp", "map_timestamp"),
+            ("is_finished", {"bool"}, "ko_is_finished", "map_is_finished"),
+            ("reading_status", {"text"}, "ko_reading_status", "map_reading_status"),
         ]
 
         columns = self._load_custom_columns()
@@ -102,12 +139,27 @@ class ConfigWidget(QWidget):
         self.map_timestamp = self._create_mapping_combo(
             columns, "timestamp", {"datetime"}, prefs["map_timestamp"], "ko_timestamp"
         )
+        self.map_is_finished = self._create_mapping_combo(
+            columns, "is_finished", {"bool"}, prefs["map_is_finished"], "ko_is_finished"
+        )
+        self.map_reading_status = self._create_mapping_combo(
+            columns, "reading_status", {"text"}, prefs["map_reading_status"], "ko_reading_status"
+        )
         layout.addRow("字段映射 - document(Text/Composite)", self.map_document)
         layout.addRow("字段映射 - progress(Text)", self.map_progress)
         layout.addRow("字段映射 - percentage(Float)", self.map_percentage)
         layout.addRow("字段映射 - device(Text)", self.map_device)
         layout.addRow("字段映射 - device_id(Text)", self.map_device_id)
         layout.addRow("字段映射 - timestamp(Date)", self.map_timestamp)
+        layout.addRow("字段映射 - is_finished(Bool)", self.map_is_finished)
+        layout.addRow("字段映射 - reading_status(Text)", self.map_reading_status)
+
+        self.read_done_threshold = QDoubleSpinBox(self)
+        self.read_done_threshold.setDecimals(4)
+        self.read_done_threshold.setRange(0.0, 1.0)
+        self.read_done_threshold.setSingleStep(0.01)
+        self.read_done_threshold.setValue(float(prefs["read_done_threshold"] or 0.98))
+        layout.addRow("读完阈值比例(>=该值判定读完)", self.read_done_threshold)
 
         self._users = self._load_users()
         self.user_list = QListWidget(self)
@@ -296,6 +348,8 @@ class ConfigWidget(QWidget):
                 "device": str(self.map_device.currentData() or ""),
                 "device_id": str(self.map_device_id.currentData() or ""),
                 "timestamp": str(self.map_timestamp.currentData() or ""),
+                "is_finished": str(self.map_is_finished.currentData() or ""),
+                "reading_status": str(self.map_reading_status.currentData() or ""),
             }
         )
 
@@ -307,6 +361,8 @@ class ConfigWidget(QWidget):
             "device": self.map_device,
             "device_id": self.map_device_id,
             "timestamp": self.map_timestamp,
+            "is_finished": self.map_is_finished,
+            "reading_status": self.map_reading_status,
         }
         for logical_name, allowed_types, create_label, _pref_key in self._mapping_definitions:
             self._populate_combo(
@@ -335,6 +391,8 @@ class ConfigWidget(QWidget):
             "device": str(self.map_device.currentData() or ""),
             "device_id": str(self.map_device_id.currentData() or ""),
             "timestamp": str(self.map_timestamp.currentData() or ""),
+            "is_finished": str(self.map_is_finished.currentData() or ""),
+            "reading_status": str(self.map_reading_status.currentData() or ""),
         }
         selected[logical_name] = target_key
         self._refresh_all_mapping_combos_with_selected(selected)
@@ -412,6 +470,10 @@ class ConfigWidget(QWidget):
             db.create_custom_column(label=label, name=label, datatype="text", is_multiple=False)
         elif logical_name == "timestamp":
             db.create_custom_column(label=label, name=label, datatype="datetime", is_multiple=False)
+        elif logical_name == "is_finished":
+            db.create_custom_column(label=label, name=label, datatype="bool", is_multiple=False)
+        elif logical_name == "reading_status":
+            db.create_custom_column(label=label, name=label, datatype="text", is_multiple=False)
         else:
             return "", False
 
@@ -419,6 +481,8 @@ class ConfigWidget(QWidget):
 
     def save_settings(self):
         prefs["port"] = int(self.port.value())
+        prefs["bind_ip"] = str(self.bind_ip.text() or "").strip() or "127.0.0.1"
+        prefs["base_path"] = normalize_base_path(self.base_path.text())
         prefs["open_registrations"] = bool(self.open_registrations.isChecked())
         prefs["receive_random_device_id"] = bool(self.receive_random_device_id.isChecked())
         prefs["auto_start_server"] = bool(self.auto_start_server.isChecked())
@@ -429,6 +493,11 @@ class ConfigWidget(QWidget):
         prefs["map_device"] = str(self.map_device.currentData() or "")
         prefs["map_device_id"] = str(self.map_device_id.currentData() or "")
         prefs["map_timestamp"] = str(self.map_timestamp.currentData() or "")
+        prefs["map_is_finished"] = str(self.map_is_finished.currentData() or "")
+        prefs["map_reading_status"] = str(self.map_reading_status.currentData() or "")
+        prefs["read_done_threshold"] = max(
+            0.0, min(1.0, float(self.read_done_threshold.value()))
+        )
         prefs["users"] = dict(self._users)
         if self._created_new_field:
             self._show_restart_prompt()

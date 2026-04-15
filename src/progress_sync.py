@@ -3,7 +3,8 @@ from urllib.parse import unquote
 
 
 def handle_post(owner, handler):
-    if handler.path != "/users/create":
+    req_path = getattr(handler, "route_path", handler.path)
+    if req_path != "/users/create":
         return False
     body = owner._read_json_body(handler)
     if not body:
@@ -26,7 +27,8 @@ def handle_post(owner, handler):
 
 
 def handle_put(owner, handler):
-    if handler.path not in ("/syncs/progress", "/syncs/progress/"):
+    req_path = getattr(handler, "route_path", handler.path)
+    if req_path not in ("/syncs/progress", "/syncs/progress/"):
         return False
     ok, username, password = owner._auth(handler)
     if not ok:
@@ -69,7 +71,8 @@ def handle_put(owner, handler):
 
 
 def handle_get(owner, handler):
-    if handler.path == "/users/auth":
+    req_path = getattr(handler, "route_path", handler.path)
+    if req_path == "/users/auth":
         ok, username, password = owner._auth(handler)
         if not ok:
             owner._send_json(handler, 401, {"message": "Unauthorized"})
@@ -84,12 +87,12 @@ def handle_get(owner, handler):
             owner._send_json(handler, 403, {"message": "Forbidden"})
         return True
 
-    if handler.path.startswith("/syncs/progress/"):
+    if req_path.startswith("/syncs/progress/"):
         ok, username, password = owner._auth(handler)
         if not ok:
             owner._send_json(handler, 401, {"message": "Unauthorized"})
             return True
-        document = unquote(handler.path.replace("/syncs/progress/", "", 1))
+        document = unquote(req_path.replace("/syncs/progress/", "", 1))
         if not document:
             owner._send_json(handler, 400, {"message": "Invalid request"})
             return True
