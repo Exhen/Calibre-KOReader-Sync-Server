@@ -4,7 +4,18 @@ from tempfile import gettempdir
 from urllib.error import URLError
 from urllib.request import urlopen
 
-from qt.core import QDesktopServices, QDialog, QHBoxLayout, QListWidget, QMenu, QPushButton, QUrl, QVBoxLayout
+from qt.core import (
+    QDesktopServices,
+    QDialog,
+    QHBoxLayout,
+    QListWidget,
+    QMenu,
+    QPlainTextEdit,
+    QPushButton,
+    QSplitter,
+    QUrl,
+    QVBoxLayout,
+)
 
 from calibre.gui2 import error_dialog, info_dialog
 from calibre.gui2.actions import InterfaceAction
@@ -33,6 +44,9 @@ class MinimalFlaskInterfaceAction(InterfaceAction):
         self.stop_action = menu.addAction("停止服务")
         self.health_action = menu.addAction("健康检查(/healthstatus)")
         self.pending_action = menu.addAction("未入库数据")
+        self.pending_action.setToolTip("因找不到书目而暂存的阅读进度（sync）队列")
+        self.pending_highlights_action = menu.addAction("未入库标注")
+        self.pending_highlights_action.setToolTip("因找不到书目而暂存的高亮/笔记（PUT）队列")
         self.open_log_dir_action = menu.addAction("打开日志所在目录")
         self.dedupe_highlights_action = menu.addAction("选中书籍：笔记去重")
         menu.addSeparator()
@@ -42,6 +56,7 @@ class MinimalFlaskInterfaceAction(InterfaceAction):
         self.stop_action.triggered.connect(self.stop_server)
         self.health_action.triggered.connect(self.health_check)
         self.pending_action.triggered.connect(self.open_pending_entries)
+        self.pending_highlights_action.triggered.connect(self.open_pending_highlight_entries)
         self.open_log_dir_action.triggered.connect(self.open_log_dir)
         self.dedupe_highlights_action.triggered.connect(self.dedupe_selected_highlights)
         self.config_action.triggered.connect(self.open_config)
@@ -52,6 +67,7 @@ class MinimalFlaskInterfaceAction(InterfaceAction):
         self.stop_action.setIcon(self.icon)
         self.health_action.setIcon(self.icon)
         self.pending_action.setIcon(self.icon)
+        self.pending_highlights_action.setIcon(self.icon)
         self.open_log_dir_action.setIcon(self.icon)
         self.dedupe_highlights_action.setIcon(self.icon)
         self.config_action.setIcon(self.icon)
@@ -250,6 +266,91 @@ class MinimalFlaskInterfaceAction(InterfaceAction):
     def shutting_down(self):
         if self.server and self.server.is_running:
             self.server.stop()
+
+    def _pending_highlight_entries_for_ui(self):
+        if self.server is not None and getattr(self.server, "is_running", False):
+            return self.server.get_pending_highlight_entries()
+        return WebServerController.read_pending_highlight_entries_from_disk()
+
+    def open_pending_highlight_entries(self):
+        entries = self._pending_highlight_entries_for_ui()
+        dialog = QDialog(self.gui)
+        dialog.setWindowTitle("未入库标注")
+        dialog.resize(920, 560)
+        layout = QVBoxLayout(dialog)
+        splitter = QSplitter(dialog)
+        list_widget = QListWidget(dialog)
+        detail = QPlainTextEdit(dialog)
+        detail.setReadOnly(True)
+        detail.setPlaceholderText("在左侧选择一条队列记录，右侧显示该条目的完整 JSON。")
+        splitter.addWidget(list_widget)
+        splitter.addWidget(detail)
+        splitter.setStretchFactor(0, 2)
+        splitter.setStretchFactor(1, 3)
+        layout.addWidget(splitter)
+
+        def _entry_summary(entry, idx):
+            user = entry.get("username") or ""
+            doc = entry.get("document") or ""
+            reason = entry.get("reason") or ""
+            ts = entry.get("timestamp") or ""
+            hs = entry.get("highlights")
+            n = len(hs) if isinstance(hs, list) else 0
+            first = ""
+            if isinstance(hs, list) and hs:
+                h0 = hs[0] if isinstance(hs[0], dict) else {}
+                first = str(h0.get("text") or h0.get("chapter") or "").strip()
+            if len(first) > 48:
+                first = first[:48] + "…"
+            return (
+                f"[{idx}] user={user} document={doc} 原因={reason} "
+                f"时间戳={ts} 高亮×{n}" + (f' 摘录「{first}」' if first else "")
+            )
+
+        def fill_list(items):
+            list_widget.clear()
+            for idx, item in enumerate(items):
+                list_widget.addItem(_entry_summary(item, idx))
+
+        def on_selection_changed():
+            row = list_widget.currentRow()
+            if row < 0 or row >= len(entries_ref[0]):
+                detail.clear()
+                return
+            try:
+                text = json.dumps(entries_ref[0][row], ensure_ascii=False, indent=2)
+            except Exception as err:
+                text = str(err)
+            if len(text) > 120_000:
+                text = text[:120_000] + "\n\n…（内容过长已截断）"
+            detail.setPlainText(text)
+
+        entries_ref = [entries]
+
+        def refresh():
+            entries_ref[0] = self._pending_highlight_entries_for_ui()
+            fill_list(entries_ref[0])
+            if list_widget.count() > 0:
+                list_widget.setCurrentRow(0)
+            else:
+                detail.clear()
+
+        btn_layout = QHBoxLayout()
+        refresh_btn = QPushButton("刷新", dialog)
+        close_btn = QPushButton("关闭", dialog)
+        btn_layout.addWidget(refresh_btn)
+        btn_layout.addStretch()
+        btn_layout.addWidget(close_btn)
+        layout.addLayout(btn_layout)
+
+        refresh_btn.clicked.connect(refresh)
+        close_btn.clicked.connect(dialog.accept)
+        list_widget.currentItemChanged.connect(lambda _c, _p: on_selection_changed())
+
+        fill_list(entries_ref[0])
+        if list_widget.count() > 0:
+            list_widget.setCurrentRow(0)
+        dialog.exec()
 
     def open_pending_entries(self):
         if self.server is None:

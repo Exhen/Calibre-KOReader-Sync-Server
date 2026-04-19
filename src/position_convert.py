@@ -2,7 +2,9 @@ import re
 
 
 _POS_RE = re.compile(
-    r"^/body/DocFragment\[(?P<docfrag>\d+)\]/body(?P<inner>(?:/[a-zA-Z_]+(?:\[\d+\])?)*)/text\(\)\.(?P<offset>\d+)$"
+    r"^/body/DocFragment\[(?P<docfrag>\d+)\]/body(?P<inner>(?:/[a-zA-Z_]+(?:\[\d+\])?)*)/text\(\)"
+    r"(?:\[(?P<textidx>\d+)\])?"
+    r"\.(?P<offset>\d+)$"
 )
 
 

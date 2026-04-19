@@ -2,7 +2,6 @@ from urllib.parse import unquote
 
 from calibre_plugins.min_flask_ia.epub_cfi_koreader import annotation_to_koreader_pos
 from calibre_plugins.min_flask_ia.highlight_dedupe import (
-    _build_db_highlight_annotation,
     _build_epubcfi,
     _fallback_pos_from_cfi,
     _highlights_from_pending_entries,
@@ -82,17 +81,6 @@ def handle_put(owner, handler):
             f"[highlights_put] cfi-merge incoming={incoming_n} outgoing={len(highlights)} book_id={book_id}"
         )
 
-        for a in [
-            _build_db_highlight_annotation(
-                db, book_id, item, debug_log=owner._log_debug
-            )
-            for item in highlights
-        ]:
-            owner._log_debug(
-                "[highlights_put] mapped "
-                f"spine_index={a.get('spine_index')} spine_name={a.get('spine_name')} "
-                f"start_cfi={a.get('start_cfi')} end_cfi={a.get('end_cfi')} style={a.get('style')}"
-            )
         try:
             fmt = db.prefers_formats(book_id, ("EPUB", "KEPUB"), "000")
         except Exception:
@@ -161,6 +149,9 @@ def handle_get(owner, handler):
             for row in rows:
                 annot = row.get("annotation", {}) if isinstance(row, dict) else {}
                 if annot.get("type") != "highlight":
+                    continue
+                # Calibre keeps soft-deleted annotations as skeletons for merge; omit from sync.
+                if isinstance(annot, dict) and annot.get("removed"):
                     continue
                 spine_index = int(annot.get("spine_index", 0) or 0)
                 start_cfi = annot.get("start_cfi")

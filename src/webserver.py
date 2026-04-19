@@ -372,6 +372,18 @@ class WebServerController:
         with self._store_lock:
             return self._get_pending_entries()
 
+    def get_pending_highlight_entries(self):
+        with self._store_lock:
+            return self._get_pending_highlight_entries()
+
+    @staticmethod
+    def read_pending_highlight_entries_from_disk():
+        """Read highlight queue from plugin prefs (no running server required)."""
+        p = JSONConfig("plugins/min_flask_ia")
+        p.defaults["pending_highlight_entries"] = []
+        entries = p["pending_highlight_entries"]
+        return list(entries) if isinstance(entries, list) else []
+
     def retry_pending_entries(self, indices=None):
         with self._store_lock:
             entries = self._get_pending_entries()

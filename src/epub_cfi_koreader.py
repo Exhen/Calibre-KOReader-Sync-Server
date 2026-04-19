@@ -1,6 +1,6 @@
 """
 Resolve calibre EPUB CFI against the actual EPUB XHTML, then build KOReader
-`pos` strings (/body/DocFragment[n]/body/p[i]/text().off).
+`pos` strings (/body/DocFragment[n]/body/p[i]/text().off or .../text()[k].off).
 
 Uses calibre's CFI parser and decode_cfi (calibre/ebooks/epub/cfi/parse.py).
 DocFragment index: one per spine item, 1-based (spine_index + 1), matching
@@ -88,6 +88,38 @@ def _child_cfi_step(parent, child):
     return 0
 
 
+def _element_id_for_cfi_assertion(el):
+    """
+    Return an element id suitable for an EPUB CFI id-assertion (e.g. /2/4/2[pos1_1]/1:0).
+    Calibre's decode_cfi matches via @id in the subtree; without an assertion, a bare
+    numeric path can be ambiguous or fail in the viewer.
+    """
+    if el is None:
+        return None
+    eid = el.get("id") or el.get("{http://www.w3.org/XML/1998/namespace}id")
+    if not eid:
+        return None
+    eid = str(eid).strip()
+    if not eid:
+        return None
+    # Must be safe inside [...] and in an XPath literal for decode_cfi.
+    if any(c in eid for c in '[]"\'<>&\n\r'):
+        return None
+    if not re.match(r"^[A-Za-z0-9_\-.:]+$", eid):
+        return None
+    return eid
+
+
+def _cfi_path_segment_for_child(parent, child):
+    step = _child_cfi_step(parent, child)
+    if step <= 0:
+        return None
+    eid = _element_id_for_cfi_assertion(child)
+    if eid:
+        return f"{step}[{eid}]"
+    return str(step)
+
+
 def _resolve_pos_inner_node(body, inner_path):
     node = body
     for part in [p for p in inner_path.split("/") if p]:
@@ -103,6 +135,104 @@ def _resolve_pos_inner_node(body, inner_path):
     return node
 
 
+def _resolve_koreader_body_inner_path(body, inner_path):
+    """
+    Map KOReader `inner` path under <body> to an lxml element.
+
+    For a lone `/p[N]` segment, N is the index among all <p> under body in document
+    order — same as KOReader / epub_fragment_to_koreader_pos (`_list_body_ps`), not
+    the N-th direct child of body.
+    """
+    inner_path = (inner_path or "").strip()
+    if not inner_path:
+        return None
+    parts = [p for p in inner_path.split("/") if p]
+    if len(parts) == 1:
+        m = re.match(r"^p\[(\d+)\]$", parts[0], re.I)
+        if m:
+            try:
+                idx = int(m.group(1))
+            except Exception:
+                return None
+            ps = _list_body_ps(body)
+            if 1 <= idx <= len(ps):
+                return ps[idx - 1]
+            return None
+    return _resolve_pos_inner_node(body, inner_path)
+
+
+def parse_koreader_docfragment_pos(pos):
+    """
+    Parse KOReader rolling-open document paths::
+
+        /body/DocFragment[n]/body[/...]/text().off
+        /body/DocFragment[n]/body[/...]/text()[k].off
+
+    ``[k]`` is the 1-based XPath text-node index under the resolved element; ``off``
+    is a character offset (local to that text node when k is given, otherwise treated
+    as offset within the full concatenated text of the resolved element — both
+    occur in the wild; we normalize to a single offset in itertext() order).
+
+    Returns ``(docfrag, inner, text_node_1based, off)`` or ``None``.
+    """
+    raw = str(pos or "").strip()
+    m = re.match(
+        r"^/body/DocFragment\[(?P<docfrag>\d+)\]/body(?P<inner>.*)/text\(\)"
+        r"(?:\[(?P<textidx>\d+)\])?"
+        r"\.(?P<off>\d+)$",
+        raw,
+    )
+    if not m:
+        return None
+    try:
+        docfrag = int(m.group("docfrag"))
+        off = int(m.group("off"))
+    except Exception:
+        return None
+    inner = (m.group("inner") or "").strip()
+    tix = m.group("textidx")
+    text_node_1based = int(tix) if tix is not None else None
+    return docfrag, inner, text_node_1based, off
+
+
+def _iter_xpath_text_segments(elem):
+    """Document-order text segments under elem (XPath //text() style)."""
+    if elem is None:
+        return
+    if elem.text:
+        yield elem.text
+    for child in elem:
+        yield from _iter_xpath_text_segments(child)
+        if child.tail:
+            yield child.tail
+
+
+def _effective_text_offset_in_element(target_el, text_node_1based, raw_offset):
+    """Turn KOReader text()[k].off into a single offset in ``''.join(target_el.itertext())``."""
+    if target_el is None:
+        return 0
+    full = "".join(target_el.itertext())
+    if not full:
+        return 0
+    try:
+        off = int(raw_offset)
+    except Exception:
+        off = 0
+    if off < 0:
+        off = 0
+    if text_node_1based is None or text_node_1based < 1:
+        return min(off, len(full))
+    segs = list(_iter_xpath_text_segments(target_el))
+    if not segs or text_node_1based > len(segs):
+        return min(off, len(full))
+    leading = sum(len(s or "") for s in segs[: text_node_1based - 1])
+    seg = segs[text_node_1based - 1] or ""
+    # If offset already spans past this segment, treat as global (KOReader often uses global in p).
+    if off > len(seg) and off <= len(full):
+        return min(off, len(full))
+    return min(leading + off, len(full))
+
+
 def _build_cfi_fragment_for_element(html_root, target, text_offset):
     # Build path from document root (/2 -> html) then element steps.
     chain = []
@@ -116,19 +246,19 @@ def _build_cfi_fragment_for_element(html_root, target, text_offset):
     if cur is not html_root:
         return ""
     chain.reverse()
-    steps = [2]  # document -> html
+    segments = ["2"]  # document -> html
     for parent, child in chain:
-        step = _child_cfi_step(parent, child)
-        if step <= 0:
+        seg = _cfi_path_segment_for_child(parent, child)
+        if seg is None:
             return ""
-        steps.append(step)
+        segments.append(seg)
     try:
         toff = int(text_offset or 0)
     except Exception:
         toff = 0
     if toff < 0:
         toff = 0
-    return "/" + "/".join(str(s) for s in steps) + f"/1:{toff}"
+    return "/" + "/".join(segments) + f"/1:{toff}"
 
 
 def _read_spine_xml(zf, spine_index):
@@ -202,6 +332,48 @@ def _decode_cfi_element_only(root, steps):
 
 def _list_body_ps(body):
     return [n for n in body.iter() if _local_name(n) == "p"]
+
+
+def _koreader_inner_path_body_to_element(body, target_el):
+    """
+    KOReader xpointer segment from <body> (exclusive) down to target_el (inclusive).
+
+    Uses the same indexing as _resolve_pos_inner_node: at each level, index is 1-based
+    among element children of that parent with the same local tag name.
+
+    - For ``p`` always emit ``/p[n]`` (KOReader expects an explicit paragraph index).
+    - For other tags, if n==1 emit ``/tag`` (e.g. ``/div``); if n>1 emit ``/tag[n]``.
+    """
+    if target_el is None or body is None:
+        return ""
+    chain = []
+    cur = target_el
+    while cur is not None and cur is not body:
+        parent = cur.getparent()
+        if parent is None:
+            return ""
+        chain.append((parent, cur))
+        cur = parent
+    if cur is not body:
+        return ""
+    chain.reverse()
+    parts = []
+    for parent, child in chain:
+        tag = (_local_name(child) or "").lower()
+        if not tag:
+            return ""
+        sibs = [c for c in parent.iterchildren("*") if (_local_name(c) or "").lower() == tag]
+        try:
+            idx = sibs.index(child) + 1
+        except ValueError:
+            return ""
+        if tag == "p":
+            parts.append(f"/p[{idx}]")
+        elif idx == 1:
+            parts.append(f"/{tag}")
+        else:
+            parts.append(f"/{tag}[{idx}]")
+    return "".join(parts)
 
 
 def _offset_in_p_for_global_subtree(p_el, inner_el, offset_in_inner_concat):
@@ -339,12 +511,10 @@ def epub_fragment_to_koreader_pos(epub_abspath, spine_index, cfi_fragment, debug
         _dbg("no <p> elements found under body")
         return ""
     try:
-        p_index = ps.index(p_el) + 1
+        ps.index(p_el)
     except ValueError:
-        p_index = 1
         for i, p in enumerate(ps):
             if inner_el in p.iterdescendants() or inner_el == p:
-                p_index = i + 1
                 p_el = p
                 break
 
@@ -356,7 +526,14 @@ def epub_fragment_to_koreader_pos(epub_abspath, spine_index, cfi_fragment, debug
         off_in_p = p_len
 
     docfrag = max(1, spine_index + 1)
-    pos = f"/body/DocFragment[{docfrag}]/body/p[{p_index}]/text().{off_in_p}"
+    inner_suffix = _koreader_inner_path_body_to_element(body, p_el)
+    if not inner_suffix:
+        try:
+            p_index = ps.index(p_el) + 1
+        except ValueError:
+            p_index = 1
+        inner_suffix = f"/p[{p_index}]"
+    pos = f"/body/DocFragment[{docfrag}]/body{inner_suffix}/text().{off_in_p}"
     _dbg(f"resolved pos={pos}")
     return pos
 
@@ -444,7 +621,7 @@ def annotation_spine_name(db, book_id, spine_index):
 def koreader_pos_to_calibre_annotation_location(db, book_id, pos, debug_log=None):
     """
     Resolve KOReader pos in EPUB DOM and generate calibre-style annotation location:
-    spine_index, spine_name, cfi_fragment (e.g. /2/4/6/1:0)
+    spine_index, spine_name, cfi_fragment (e.g. /2/4/6/1:0 or /2/4/2[pos1_1]/1:14)
     """
     def _dbg(msg):
         if callable(debug_log):
@@ -454,17 +631,12 @@ def koreader_pos_to_calibre_annotation_location(db, book_id, pos, debug_log=None
                 pass
 
     raw = str(pos or "").strip()
-    m = re.match(r"^/body/DocFragment\[(\d+)\]/body(?P<inner>.*)/text\(\)\.(\d+)$", raw)
-    if not m:
+    parsed = parse_koreader_docfragment_pos(raw)
+    if not parsed:
         _dbg(f"pos does not match format: {raw}")
         return None, "", ""
-    try:
-        docfrag = int(m.group(1))
-        text_offset = int(m.group(3))
-    except Exception:
-        return None, "", ""
+    docfrag, inner_path, text_node_1based, raw_text_offset = parsed
     spine_index = max(0, docfrag - 1)
-    inner_path = (m.group("inner") or "").strip()
 
     path, _fmt = _book_epub_path_and_fmt(db, book_id)
     if not path:
@@ -481,10 +653,13 @@ def koreader_pos_to_calibre_annotation_location(db, book_id, pos, debug_log=None
             if body is None:
                 _dbg("body not found while resolving pos")
                 return spine_index, spine_name or "", ""
-            target = _resolve_pos_inner_node(body, inner_path)
+            target = _resolve_koreader_body_inner_path(body, inner_path)
             if target is None:
                 _dbg(f"inner xpath not found: {inner_path}")
                 return spine_index, spine_name or "", ""
+            text_offset = _effective_text_offset_in_element(
+                target, text_node_1based, raw_text_offset
+            )
             cfi_fragment = _build_cfi_fragment_for_element(html_root, target, text_offset)
             _dbg(
                 f"resolved pos -> spine_index={spine_index} spine_name={spine_name} "

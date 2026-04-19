@@ -22,6 +22,7 @@ from calibre.ebooks.epub.cfi.parse import cfi_sort_key
 from calibre_plugins.min_flask_ia.epub_cfi_koreader import (
     annotation_to_koreader_pos,
     koreader_pos_to_calibre_annotation_location,
+    parse_koreader_docfragment_pos,
 )
 from calibre_plugins.min_flask_ia.position_convert import calibre_cfi_to_koreader_pos
 
@@ -267,21 +268,21 @@ def _toc_title_from_spine(epub_path, spine_name):
 
 
 def _parse_koreader_pos(pos):
-    raw = str(pos or "").strip()
-    m = re.match(
-        r"^/body/DocFragment\[(\d+)\]/body(?P<inner>.*?)/p\[(\d+)\]/text\(\)\.(?P<off>\d+)$",
-        raw,
-    )
+    """Return (docfrag, inner_before_p, p_index, off) for paths ending in /p[k]/text()...."""
+    parsed = parse_koreader_docfragment_pos(pos)
+    if not parsed:
+        return None
+    docfrag, inner_full, _textidx, off = parsed
+    inner_full = inner_full or ""
+    m = re.search(r"/p\[(\d+)\]$", inner_full)
     if not m:
         return None
     try:
-        docfrag = int(m.group(1))
-        p_index = int(m.group(3))
-        off = int(m.group("off"))
+        p_index = int(m.group(1))
     except Exception:
         return None
-    inner = (m.group("inner") or "").strip()
-    return docfrag, inner, p_index, off
+    prefix = inner_full[: m.start()].strip()
+    return docfrag, prefix, p_index, off
 
 
 def _paragraph_text_for_pos(db, book_id, pos):
